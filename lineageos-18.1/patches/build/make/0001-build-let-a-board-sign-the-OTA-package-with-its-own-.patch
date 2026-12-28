@@ -1,0 +1,55 @@
+From c432e47a06e4c2ad80d1d406c1a7c83e9afc6a1c Mon Sep 17 00:00:00 2001
+From: giannoccarol <giannoccarol@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:20:05 +0100
+Subject: [PATCH] build: let a board sign the OTA package with its own
+ certificate
+
+BOARD_OTA_PACKAGE_CERTIFICATE signs the package with a key other than the
+one of the apps, and adds that certificate to otacerts.zip. A device that
+moves from the public test keys to private ones can still update the builds
+already installed, whose updater only knows the old key.
+
+Change-Id: Ia7500cbac26a289bef83afd651eeafbe1093965f
+---
+ core/Makefile                      | 4 +++-
+ target/product/security/Android.mk | 9 ++++++---
+ 2 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/core/Makefile b/core/Makefile
+index 027df58..7060389 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -5007,7 +5007,9 @@ else
+ endif
+ endif
+ 
+-$(INTERNAL_OTA_PACKAGE_TARGET): KEY_CERT_PAIR := $(DEFAULT_KEY_CERT_PAIR)
++# BOARD_OTA_PACKAGE_CERTIFICATE: sign the package with another key than the
++# apps, so that the updater of the builds already installed accepts it.
++$(INTERNAL_OTA_PACKAGE_TARGET): KEY_CERT_PAIR := $(if $(BOARD_OTA_PACKAGE_CERTIFICATE),$(BOARD_OTA_PACKAGE_CERTIFICATE),$(DEFAULT_KEY_CERT_PAIR))
+ $(INTERNAL_OTA_PACKAGE_TARGET): .KATI_IMPLICIT_OUTPUTS := $(INTERNAL_OTA_METADATA)
+ $(INTERNAL_OTA_PACKAGE_TARGET): $(BUILT_TARGET_FILES_PACKAGE) $(OTA_FROM_TARGET_FILES)
+ 	@echo "Package OTA: $@"
+diff --git a/target/product/security/Android.mk b/target/product/security/Android.mk
+index d6a8b53..518ba7c 100644
+--- a/target/product/security/Android.mk
++++ b/target/product/security/Android.mk
+@@ -55,9 +55,12 @@ LOCAL_MODULE_CLASS := ETC
+ LOCAL_MODULE_STEM := otacerts.zip
+ LOCAL_MODULE_PATH := $(TARGET_OUT_ETC)/security
+ include $(BUILD_SYSTEM)/base_rules.mk
+-$(LOCAL_BUILT_MODULE): PRIVATE_CERT := $(DEFAULT_SYSTEM_DEV_CERTIFICATE).x509.pem
+-$(LOCAL_BUILT_MODULE): $(SOONG_ZIP) $(DEFAULT_SYSTEM_DEV_CERTIFICATE).x509.pem
+-	$(SOONG_ZIP) -o $@ -j -f $(PRIVATE_CERT)
++# The key of BOARD_OTA_PACKAGE_CERTIFICATE is accepted too
++ota_certs := $(sort $(DEFAULT_SYSTEM_DEV_CERTIFICATE).x509.pem \
++	$(if $(BOARD_OTA_PACKAGE_CERTIFICATE),$(BOARD_OTA_PACKAGE_CERTIFICATE).x509.pem))
++$(LOCAL_BUILT_MODULE): PRIVATE_CERTS := $(ota_certs)
++$(LOCAL_BUILT_MODULE): $(SOONG_ZIP) $(ota_certs)
++	$(SOONG_ZIP) -o $@ -j $(foreach key_file, $(PRIVATE_CERTS), -f $(key_file))
+ 
+ 
+ #######################################
+-- 
+2.98.0
+

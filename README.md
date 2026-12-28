@@ -32,6 +32,7 @@ git clone https://github.com/lumia-msm8974/martini-manifests
 (cd packages/apps/Camera2 && git am ../../../martini-manifests/lineageos-18.1/patches/packages/apps/Camera2/*.patch)
 (cd frameworks/opt/net/wifi && git am ../../../../martini-manifests/lineageos-18.1/patches/frameworks/opt/net/wifi/*.patch)
 (cd packages/apps/Updater && git am ../../../martini-manifests/lineageos-18.1/patches/packages/apps/Updater/*.patch)
+(cd build/make && git am ../../martini-manifests/lineageos-18.1/patches/build/make/*.patch)
 ```
 
 - `frameworks/base/0001`: SystemUI builds one `ThumbnailData` per task snapshot (recents).
@@ -39,8 +40,7 @@ git clone https://github.com/lumia-msm8974/martini-manifests
   to `false`, so a scrolling marquee has no fading edges (each one costs the Adreno 330 a framebuffer copy in
   the middle of the frame).
 - `frameworks/base/0003`: ActivityManager reads its cached process limit from
-  `ro.config.max_cached_processes` (32 when unset); the msm8974 common tree sets 64, so the low memory killer,
-  not a count, decides how many background apps stay alive.
+  `ro.config.max_cached_processes` (32 when unset, the value in use since 2026-12-19).
 - `frameworks/base/0004`: SettingsProvider loads a default for the animator duration scale
   (`def_animator_duration_scale`); the msm8974 common tree overlays it, with the window and transition scales, to
   0.5x for new installations.
@@ -55,6 +55,8 @@ git clone https://github.com/lumia-msm8974/martini-manifests
   resumes by itself after 10 s, only on Wi-Fi or Ethernet (up to 5 resumes in a row that get no data, and up to 10
   minutes of waiting for Wi-Fi). Without it a download stalled for good when the router moved the phone to the other
   band, until the user paused and resumed it.
+- `build/make/0001`: `BOARD_OTA_PACKAGE_CERTIFICATE` signs the update package with its own certificate, so the apps can
+  use private keys while the package stays on the test key that the older builds accept.
 - `packages/apps/Camera2/0001`: back camera video mode in the settings, shown only on martini: Standard, 1080p at
   60 fps, 4K at 30 fps (centre crop).
 
