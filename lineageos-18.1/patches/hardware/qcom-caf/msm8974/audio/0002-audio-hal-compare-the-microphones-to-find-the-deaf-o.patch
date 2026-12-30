@@ -1,0 +1,242 @@
+From 1efb1a9cfc8c21c23ac9c31ee0b36e572436d6b1 Mon Sep 17 00:00:00 2001
+From: giannoccarol <giannoccarol@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:24:57 +0100
+Subject: [PATCH] audio: hal: compare the microphones to find the deaf ones
+
+The level alone gives no answer in a quiet room, and until there is one a
+phone with two deaf microphones is silent in the loudspeaker calls.
+
+Compare what the microphones hear instead: two that work pick up the same
+room, a deaf one only its own noise, and this shows in silence too. Until
+the answer the weak ones are replaced for the time being.
+
+Change-Id: If6203c79581a357c248119447d43637a3aef5988
+---
+ hal/audio_extn/mics.c | 131 +++++++++++++++++++++++++++++++++---------
+ 1 file changed, 103 insertions(+), 28 deletions(-)
+
+diff --git a/hal/audio_extn/mics.c b/hal/audio_extn/mics.c
+index e069169..d3fbb47 100644
+--- a/hal/audio_extn/mics.c
++++ b/hal/audio_extn/mics.c
+@@ -22,10 +22,13 @@
+  * to a working one.
+  *
+  * The check runs once, some seconds after the start, when nothing records:
+- * 1.5 s of the four raw channels, of which only the level is kept. A room that
+- * is too quiet gives no answer and the check is tried again later; an answer
+- * counts when two checks in a row agree. The result
+- * is in persist.vendor.audio.mics.deaf: "none" or the numbers, such as "34".
++ * 1.5 s of the four raw channels, of which only the levels and how alike the
++ * channels are is kept. Two working microphones hear the same room, a deaf one
++ * only its own noise, and this shows in a quiet room too. An answer counts when
++ * two checks in a row agree; until then the weak ones are replaced for the time
++ * being, because with a deaf one the loudspeaker calls would be silent. The
++ * result is in persist.vendor.audio.mics.deaf: "none" or the numbers, such as
++ * "34".
+  */
+ 
+ #define LOG_TAG "audio_hw_mics"
+@@ -57,16 +60,25 @@
+ #define SKIP_PERIODS 25  /* 0.5 s: the filters of the codec settle */
+ #define USE_PERIODS 50   /* 1 s */
+ 
++#define DECIMATE 4       /* after the 2 kHz filter */
++#define SAMPLES (USE_PERIODS * PERIOD / DECIMATE)
++#define MAX_LAG 6        /* 0.5 ms, 17 cm of air */
++
+ /*
+- * dBFS between 200 Hz and 2 kHz, with the +30 dB of the check path. Measured
+- * on a 930: working ones -65 and -60 in a quiet room, deaf ones -86, up to -77
+- * with more noise around (-50).
++ * Best correlation between two channels, 200 Hz to 2 kHz, over a second.
++ * Measured in a quiet room: 0.60 to 0.86 for the best pair, 0.22 or more for
++ * the weakest working one, 0.05 at most between a deaf and a working one. Next
++ * to a very loud sound a deaf one picks up a trace of it (0.27, 49 dB below).
+  */
+-#define LEVEL_REF -68.0f   /* the loudest one must reach this */
+-#define LIVE_WITHIN 12.0f  /* of the loudest */
+-#define DEAF_BELOW 17.0f   /* the loudest */
++#define PAIR_MIN 0.50f
++#define ALIKE_LIVE 0.20f
++#define ALIKE_DEAF 0.12f
++#define ALIKE_TRACE 0.40f
++#define TRACE_BELOW 30.0f
++#define WEAK_BELOW 10.0f /* dB under the loudest: replaced until there is an answer */
+ 
+ static int is_enabled = -1;
++static int weak_mask; /* until the answer */
+ 
+ static bool mics_enabled(void)
+ {
+@@ -112,6 +124,8 @@ void audio_extn_mics_replace_deaf(struct audio_device *adev)
+     if (!mics_enabled())
+         return;
+     mask = deaf_mask();
++    if (mask < 0)
++        mask = weak_mask;
+     if (mask <= 0 || mask == (1 << NUM_MICS) - 1)
+         return;
+ 
+@@ -187,8 +201,33 @@ static int cmp_float(const void *a, const void *b)
+     return x < y ? -1 : x > y;
+ }
+ 
+-/* Fills the median level of each microphone. Called with adev->lock held. */
+-static int measure(struct audio_device *adev, float level[NUM_MICS])
++/* 0 = nothing in common, 1 = the same sound. */
++static float alike(const float *a, const float *b)
++{
++    float best = 0, ea = 1e-14f, eb = 1e-14f;
++    int i, lag;
++
++    for (i = 0; i < SAMPLES; i++) {
++        ea += a[i] * a[i];
++        eb += b[i] * b[i];
++    }
++    for (lag = -MAX_LAG; lag <= MAX_LAG; lag++) {
++        float sum = 0;
++
++        for (i = MAX_LAG; i < SAMPLES - MAX_LAG; i++)
++            sum += a[i] * b[i + lag];
++        if (fabsf(sum) > best)
++            best = fabsf(sum);
++    }
++    return best / sqrtf(ea * eb);
++}
++
++/*
++ * Fills the median level of each microphone and how alike every two are.
++ * Called with adev->lock held.
++ */
++static int measure(struct audio_device *adev, float level[NUM_MICS],
++                   float same[NUM_MICS][NUM_MICS])
+ {
+     struct pcm_config config = {
+         .channels = NUM_MICS,
+@@ -200,9 +239,14 @@ static int measure(struct audio_device *adev, float level[NUM_MICS])
+     static float power[NUM_MICS][USE_PERIODS];
+     static int16_t buf[PERIOD * NUM_MICS];
+     float z[NUM_MICS][2][2];
++    float (*sound)[SAMPLES];
+     struct biquad hp, lp;
+     struct pcm *pcm;
+-    int device, p, i, m, ret = 0;
++    int device, p, i, m, n, ret = 0;
++
++    sound = calloc(NUM_MICS, sizeof(*sound));
++    if (!sound)
++        return -ENOMEM;
+ 
+     device = platform_get_pcm_device_id(USECASE_AUDIO_RECORD, PCM_CAPTURE);
+     memset(z, 0, sizeof(z));
+@@ -211,8 +255,10 @@ static int measure(struct audio_device *adev, float level[NUM_MICS])
+ 
+     /* a calibration without the four microphone modules */
+     platform_send_audio_calibration(adev->platform, SND_DEVICE_IN_HANDSET_MIC);
+-    if (audio_route_apply_and_update_path(adev->audio_route, CHECK_PATH) < 0)
++    if (audio_route_apply_and_update_path(adev->audio_route, CHECK_PATH) < 0) {
++        free(sound);
+         return -EINVAL;
++    }
+ 
+     pcm = pcm_open(adev->snd_card, device, PCM_IN, &config);
+     if (!pcm || !pcm_is_ready(pcm)) {
+@@ -233,6 +279,8 @@ static int measure(struct audio_device *adev, float level[NUM_MICS])
+ 
+                 y = biquad_run(&lp, z[m][1], y);
+                 sum[m] += y * y;
++                if (p >= SKIP_PERIODS && i % DECIMATE == 0)
++                    sound[m][((p - SKIP_PERIODS) * PERIOD + i) / DECIMATE] = y;
+             }
+         if (p >= SKIP_PERIODS)
+             for (m = 0; m < NUM_MICS; m++)
+@@ -246,29 +294,56 @@ static int measure(struct audio_device *adev, float level[NUM_MICS])
+     for (m = 0; !ret && m < NUM_MICS; m++) {
+         qsort(power[m], USE_PERIODS, sizeof(float), cmp_float);
+         level[m] = 10.0f * log10f(power[m][USE_PERIODS / 2] + 1e-14f);
++        same[m][m] = 1;
++        for (n = 0; n < m; n++)
++            same[m][n] = same[n][m] = alike(sound[m], sound[n]);
+     }
++    memset(sound, 0, NUM_MICS * sizeof(*sound));
++    free(sound);
+     return ret;
+ }
+ 
+-/* The mask of the deaf ones, or -1 when it is not clear. */
+-static int judge(const float level[NUM_MICS])
++/*
++ * The mask of the deaf ones, or -1 when it is not clear. The two that hear most
++ * of the same sound work, the others are compared with them.
++ */
++static int judge(const float level[NUM_MICS], float same[NUM_MICS][NUM_MICS])
+ {
+     float ref = level[0];
+-    int m, mask = 0;
++    int m, n, a = 0, b = 1, mask = 0;
++    bool clear = true;
+ 
+-    ALOGI("check: levels %.1f %.1f %.1f %.1f dB", level[0], level[1], level[2], level[3]);
+-    for (m = 1; m < NUM_MICS; m++)
++    for (m = 0; m < NUM_MICS; m++) {
+         if (level[m] > ref)
+             ref = level[m];
+-    if (ref < LEVEL_REF)
+-        return -1; /* too quiet to tell */
++        for (n = 0; n < m; n++)
++            if (same[m][n] > same[a][b]) {
++                a = m;
++                b = n;
++            }
++    }
++    ALOGI("check: levels %.1f %.1f %.1f %.1f dB, alike 12:%.2f 13:%.2f 14:%.2f 23:%.2f 24:%.2f 34:%.2f",
++          level[0], level[1], level[2], level[3], same[0][1], same[0][2], same[0][3],
++          same[1][2], same[1][3], same[2][3]);
++
++    weak_mask = 0;
++    for (m = 0; m < NUM_MICS; m++)
++        if (level[m] < ref - WEAK_BELOW)
++            weak_mask |= 1 << m;
++    if (same[a][b] < PAIR_MIN)
++        return -1; /* silence, or only one works */
++
+     for (m = 0; m < NUM_MICS; m++) {
+-        if (level[m] < ref - DEAF_BELOW)
++        float s = same[m][a] > same[m][b] ? same[m][a] : same[m][b];
++
++        if (m == a || m == b)
++            continue;
++        if (s < ALIKE_DEAF || (s < ALIKE_TRACE && level[m] < ref - TRACE_BELOW))
+             mask |= 1 << m;
+-        else if (level[m] < ref - LIVE_WITHIN)
+-            return -1;
++        else if (s < ALIKE_LIVE)
++            clear = false;
+     }
+-    return mask;
++    return clear ? mask : -1;
+ }
+ 
+ static void store(int mask)
+@@ -294,14 +369,14 @@ static void *check_thread(void *arg)
+         sleep(2);
+     sleep(20);
+     while (deaf_mask() < 0) {
+-        float level[NUM_MICS];
++        float level[NUM_MICS], same[NUM_MICS][NUM_MICS];
+         int mask = -1;
+ 
+         pthread_mutex_lock(&adev->lock);
+         if (adev->mode == AUDIO_MODE_NORMAL && !adev->active_input && !adev->voice.mic_mute) {
+             tries++;
+-            if (!measure(adev, level))
+-                mask = judge(level);
++            if (!measure(adev, level, same))
++                mask = judge(level, same);
+         }
+         pthread_mutex_unlock(&adev->lock);
+         if (mask >= 0 && mask == last) {
+-- 
+2.98.0
+
